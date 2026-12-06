@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "书签备份到 GitHub",
+  "version": "0.1.0",
+  "description": "一键备份 Chrome 书签到指定 GitHub 公开仓库，自动生成可通过 GitHub Pages 访问的可搜索书签页。",
+  "permissions": ["bookmarks", "storage", "alarms"],
+  "host_permissions": ["https://api.github.com/*"],
+  "action": {
+    "default_title": "书签备份",
+    "default_popup": "popup.html"
+  },
+  "options_page": "options.html",
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}
