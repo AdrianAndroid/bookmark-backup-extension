@@ -279,4 +279,43 @@ await scenario("公开仓库且 Pages 已开启：不重复调用创建 Pages", 
   assert.equal(result.pagesEnabled, true);
 });
 
+await scenario("ref 冲突（Update is not a fast forward）：自动重试成功", async () => {
+  const big2 = bigItems();
+  let patchCalls = 0;
+  let refSha = "parent1";
+  mockFetch({
+    "GET /repos/tester/r": () => resp(200, { ...privateRepo, private: false }),
+    "GET /repos/tester/r/contents/archive.json": () => resp(404, { message: "Not Found" }),
+    "GET /repos/tester/r/pages": () => resp(200, { html_url: "https://tester.github.io/r/" }),
+    "GET /repos/tester/r/git/ref/heads/main": () => resp(200, { object: { sha: refSha } }),
+    "GET /repos/tester/r/git/commits/parent1": () => resp(200, { tree: { sha: "tree-a" } }),
+    "GET /repos/tester/r/git/commits/moved1": () => resp(200, { tree: { sha: "tree-b" } }),
+    "POST /repos/tester/r/git/blobs": () => resp(201, { sha: "blob-x" }),
+    "POST /repos/tester/r/git/trees": () => resp(201, { sha: "tree-n" }),
+    "POST /repos/tester/r/git/commits": () => resp(201, { sha: "commit-n" }),
+    "PATCH /repos/tester/r/git/refs/heads/main": () => {
+      patchCalls += 1;
+      if (patchCalls === 1) {
+        refSha = "moved1";
+        return resp(422, { message: "Update is not a fast forward" });
+      }
+      return resp(200, { ref: "refs/heads/main", object: { sha: "commit-n" } });
+    }
+  });
+  const gh = new Github("tok");
+  const r = await gh.commitManyFiles("tester", "r", "main", [{ path: "a.json", content: "x" }], "msg");
+  assert.equal(r.changed, true);
+  assert.equal(patchCalls, 2, "第一次被拒后重试成功");
+  assert.ok(calls.some(c => c.path.endsWith("/git/commits/moved1")), "重试时基于新的 ref 重建提交");
+});
+
+function bigItems() {
+  return Array.from({ length: 4200 }, (_, i) => ({
+    title: "书签" + i + "xxxxxxxxxx",
+    url: "https://example.com/path/" + i + "/" + "a".repeat(80),
+    path: ["书签栏"],
+    pathStr: "书签栏"
+  }));
+}
+
 console.log("全部 mock 测试执行完毕");

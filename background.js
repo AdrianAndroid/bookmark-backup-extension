@@ -53,9 +53,18 @@ async function backupNow() {
   return result;
 }
 
+let running = null;
+function runBackupExclusively() {
+  if (running) return running;
+  running = backupNow().finally(() => {
+    running = null;
+  });
+  return running;
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === "backup") {
-    backupNow()
+    runBackupExclusively()
       .then(r => sendResponse({ ok: true, result: r }))
       .catch(e => sendResponse({ ok: false, error: e.message }));
     return true;
@@ -73,7 +82,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === ALARM_NAME) {
-    backupNow().catch(() => {});
+    runBackupExclusively().catch(() => {});
   }
 });
 
