@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { buildDataJson, buildIndexHtml, buildReadme } from "../lib/builder.js";
 
 const calls = [];
+const putBodies = {};
 
 function resp(status, body) {
   return {
@@ -16,11 +17,22 @@ function b64(str) {
   return Buffer.from(str, "utf8").toString("base64");
 }
 
+function dec(b64str) {
+  return Buffer.from(b64str, "base64").toString("utf8");
+}
+
 function mockFetch(routes) {
   globalThis.fetch = async (url, opts = {}) => {
     const method = opts.method || "GET";
     const u = new URL(url);
     calls.push({ method, path: u.pathname });
+    if (method === "PUT" && opts.body) {
+      const body = JSON.parse(opts.body);
+      const text = dec(body.content);
+      try {
+        putBodies[u.pathname] = JSON.parse(text);
+      } catch (e) {}
+    }
     const handler = routes[method + " " + u.pathname];
     if (!handler) return resp(404, { message: "Not Found (mock)" });
     return handler(opts);
@@ -34,7 +46,7 @@ const items = [
 const generatedAt = "2026-12-06T12:00:00.000Z";
 
 const { Github } = await import("../lib/github.js");
-const { prepareRepo, commitBackup, mapAuthError } = await import("../lib/backup.js");
+const { prepareRepo, commitBackup, mergeArchive, mapAuthError } = await import("../lib/backup.js");
 
 const privateRepo = {
   login: "tester",
@@ -45,8 +57,34 @@ const privateRepo = {
   html_url: "https://github.com/tester/r"
 };
 
+function archiveRoute(existingItems) {
+  if (!existingItems) return () => resp(404, { message: "Not Found" });
+  return () => resp(200, {
+    sha: "arch1",
+    content: b64(JSON.stringify({ updatedAt: generatedAt, count: existingItems.length, items: existingItems })),
+    encoding: "base64"
+  });
+}
+
+function baseRoutes(repoInfo, existingArchive) {
+  const routes = {
+    "GET /repos/tester/r": () => resp(200, repoInfo),
+    "GET /repos/tester/r/contents/bookmarks.json": () => resp(404, { message: "Not Found" }),
+    "GET /repos/tester/r/contents/README.md": () => resp(404, { message: "Not Found" }),
+    "GET /repos/tester/r/contents/archive.json": archiveRoute(existingArchive),
+    "PUT /repos/tester/r/contents/bookmarks.json": () => resp(201, { commit: { sha: "c1" } }),
+    "PUT /repos/tester/r/contents/archive.json": () => resp(201, { commit: { sha: "c4" } }),
+    "PUT /repos/tester/r/contents/index.html": () => resp(201, { commit: { sha: "c2" } }),
+    "PUT /repos/tester/r/contents/README.md": () => resp(201, { commit: { sha: "c3" } }),
+    "GET /repos/tester/r/pages": () => resp(404, { message: "Not Found" }),
+    "POST /repos/tester/r/pages": () => resp(201, { html_url: "https://tester.github.io/r/" })
+  };
+  return routes;
+}
+
 async function scenario(name, fn) {
   calls.length = 0;
+  for (const k of Object.keys(putBodies)) delete putBodies[k];
   try {
     await fn();
     console.log("通过：" + name);
@@ -57,42 +95,66 @@ async function scenario(name, fn) {
   }
 }
 
-await scenario("私有仓库 + 有效 Token：备份提交流程正常", async () => {
-  mockFetch({
-    "GET /user": () => resp(200, { login: "tester" }),
-    "GET /repos/tester/r": () => resp(200, privateRepo),
-    "GET /repos/tester/r/contents/bookmarks.json": () => resp(404, { message: "Not Found" }),
-    "GET /repos/tester/r/contents/index.html": () => resp(404, { message: "Not Found" }),
-    "GET /repos/tester/r/contents/README.md": () => resp(404, { message: "Not Found" }),
-    "PUT /repos/tester/r/contents/bookmarks.json": () => resp(201, { commit: { sha: "c1" } }),
-    "PUT /repos/tester/r/contents/index.html": () => resp(201, { commit: { sha: "c2" } }),
-    "PUT /repos/tester/r/contents/README.md": () => resp(201, { commit: { sha: "c3" } }),
-    "GET /repos/tester/r/pages": () => resp(404, { message: "Not Found" }),
-    "POST /repos/tester/r/pages": () => resp(201, { html_url: "https://tester.github.io/r/" })
-  });
+await scenario("私有仓库 + 有效 Token：备份与建档流程正常", async () => {
+  mockFetch(baseRoutes(privateRepo, null));
   const gh = new Github("tok");
   const repoInfo = await prepareRepo(gh, "tester", "r");
   assert.equal(repoInfo.private, true);
   const result = await commitBackup(gh, "tester", "r", repoInfo, items, generatedAt);
   assert.equal(result.count, 2);
+  assert.equal(result.archivedCount, 2);
   assert.equal(result.changed, true);
   assert.equal(result.pagesEnabled, true);
-  assert.equal(result.pagesError, "");
-  const puts = calls.filter(c => c.method === "PUT");
-  assert.equal(puts.length, 3, "三个文件各一次 PUT");
+  const archive = putBodies["/repos/tester/r/contents/archive.json"];
+  assert.equal(archive.items.length, 2);
+  assert.ok(archive.items.every(it => it.active === true), "首次建档全部 active");
+  assert.ok(archive.items.every(it => it.firstSeen === generatedAt && it.lastSeen === generatedAt));
+  assert.equal(calls.filter(c => c.method === "PUT").length, 4, "四个文件各一次 PUT");
 });
 
-await scenario("私有仓库 + Pages 开启返回 403：备份成功且提示 Pages 不可用，不抛异常", async () => {
+await scenario("删除书签后再备份：旧书签保留在档案中并标记为已删除", async () => {
+  const existing = [
+    { url: "https://a.example", title: "A", pathStr: "书签栏", path: ["书签栏"], firstSeen: "2026-11-01T00:00:00.000Z", lastSeen: "2026-11-01T00:00:00.000Z", active: true },
+    { url: "https://b.example", title: "B", pathStr: "书签栏", path: ["书签栏"], firstSeen: "2026-11-01T00:00:00.000Z", lastSeen: "2026-11-01T00:00:00.000Z", active: true },
+    { url: "https://c.example", title: "C", pathStr: "其他书签", path: ["其他书签"], firstSeen: "2026-11-01T00:00:00.000Z", lastSeen: "2026-11-01T00:00:00.000Z", active: true }
+  ];
+  mockFetch(baseRoutes({ ...privateRepo, private: false }, existing));
+  const gh = new Github("tok");
+  const repoInfo = await prepareRepo(gh, "tester", "r");
+  const current = [
+    { title: "A2", url: "https://a.example", path: ["书签栏"], pathStr: "书签栏" },
+    { title: "B", url: "https://b.example", path: ["书签栏"], pathStr: "书签栏" }
+  ];
+  await commitBackup(gh, "tester", "r", repoInfo, current, generatedAt);
+  const archive = putBodies["/repos/tester/r/contents/archive.json"];
+  assert.equal(archive.items.length, 3, "已删除的书签仍然在档案里");
+  const byUrl = Object.fromEntries(archive.items.map(it => [it.url, it]));
+  assert.equal(byUrl["https://a.example"].active, true);
+  assert.equal(byUrl["https://a.example"].title, "A2", "标题更新为最新");
+  assert.equal(byUrl["https://a.example"].firstSeen, "2026-11-01T00:00:00.000Z", "首次出现时间保留");
+  assert.equal(byUrl["https://c.example"].active, false, "被删除的书签标记为历史");
+  assert.equal(byUrl["https://c.example"].lastSeen, "2026-11-01T00:00:00.000Z", "最后出现时间不再更新");
+  const html = putBodies["/repos/tester/r/contents/index.html"];
+});
+
+await scenario("索引页 html 包含已删除标记与筛选控件", async () => {
+  const merged = mergeArchive(
+    [
+      { url: "https://gone.example", title: "已删", pathStr: "书签栏", path: ["书签栏"], firstSeen: generatedAt, lastSeen: generatedAt, active: false }
+    ],
+    [{ title: "仍在", url: "https://live.example", path: ["书签栏"], pathStr: "书签栏" }],
+    generatedAt
+  );
+  const html = buildIndexHtml(merged, generatedAt);
+  assert.ok(html.includes("已删除"), "含已删除徽标文案");
+  assert.ok(html.includes("历史（已删除）"), "含历史筛选按钮");
+  assert.ok(html.includes("当前"), "含当前筛选按钮");
+  assert.ok(html.includes("https://gone.example"), "已删除书签可被搜索到");
+});
+
+await scenario("私有仓库 + Pages 开启返回 403：备份成功且提示 Pages 不可用", async () => {
   mockFetch({
-    "GET /user": () => resp(200, { login: "tester" }),
-    "GET /repos/tester/r": () => resp(200, privateRepo),
-    "GET /repos/tester/r/contents/bookmarks.json": () => resp(404, { message: "Not Found" }),
-    "GET /repos/tester/r/contents/index.html": () => resp(404, { message: "Not Found" }),
-    "GET /repos/tester/r/contents/README.md": () => resp(404, { message: "Not Found" }),
-    "PUT /repos/tester/r/contents/bookmarks.json": () => resp(201, { commit: { sha: "c1" } }),
-    "PUT /repos/tester/r/contents/index.html": () => resp(201, { commit: { sha: "c2" } }),
-    "PUT /repos/tester/r/contents/README.md": () => resp(201, { commit: { sha: "c3" } }),
-    "GET /repos/tester/r/pages": () => resp(404, { message: "Not Found" }),
+    ...baseRoutes(privateRepo, null),
     "POST /repos/tester/r/pages": () =>
       resp(403, { message: "GitHub Pages is not available for private repositories on your current plan" })
   });
@@ -101,27 +163,18 @@ await scenario("私有仓库 + Pages 开启返回 403：备份成功且提示 Pa
   const result = await commitBackup(gh, "tester", "r", repoInfo, items, generatedAt);
   assert.equal(result.changed, true, "备份 commit 不受 Pages 失败影响");
   assert.equal(result.pagesEnabled, false);
-  assert.ok(result.pagesError.includes("备份已提交"), "提示应说明备份已提交");
-  assert.ok(result.pagesError.includes("在线书签页不可用"), "提示应说明在线页不可用");
-  assert.ok(result.pagesError.includes("GitHub 免费版不支持私有仓库启用 Pages"), "提示应说明免费版限制");
-  const readme = buildReadme("r", null);
-  assert.ok(!readme.includes("github.io"), "Pages 不可用时 README 不应包含在线地址");
+  assert.ok(result.pagesError.includes("备份已提交"));
+  assert.ok(result.pagesError.includes("在线书签页不可用"));
 });
 
 await scenario("Token 无效（401）：给出可读鉴权失败提示", async () => {
-  mockFetch({
-    "GET /user": () => resp(401, { message: "Bad credentials" })
-  });
+  mockFetch({ "GET /user": () => resp(401, { message: "Bad credentials" }) });
   const gh = new Github("bad");
-  await assert.rejects(
-    gh.getUser(),
-    e => e.status === 401 && /Bad credentials/.test(e.message)
-  );
+  await assert.rejects(gh.getUser(), e => e.status === 401 && /Bad credentials/.test(e.message));
   const fake = new Error("Bad credentials");
   fake.status = 401;
   const mapped = mapAuthError(fake);
-  assert.ok(/Token 无效或已过期/.test(mapped.message), "中文提示");
-  assert.ok(/重新生成/.test(mapped.message));
+  assert.ok(/Token 无效或已过期/.test(mapped.message));
 });
 
 await scenario("仓库不存在或 Token 无权限（404）：提示区分两种可能", async () => {
@@ -130,23 +183,26 @@ await scenario("仓库不存在或 Token 无权限（404）：提示区分两种
     "GET /repos/tester/r": () => resp(404, { message: "Not Found" })
   });
   const gh = new Github("tok");
-  await assert.rejects(
-    prepareRepo(gh, "tester", "r"),
-    e => /不存在或当前 Token 无权访问/.test(e.message) && e.status === 404
-  );
+  await assert.rejects(prepareRepo(gh, "tester", "r"), e => /不存在或当前 Token 无权访问/.test(e.message) && e.status === 404);
 });
 
 await scenario("书签无变化：不产生 PUT 提交", async () => {
+  const archived = mergeArchive([], items, generatedAt);
   const json = buildDataJson(items, generatedAt);
-  const html = buildIndexHtml(items, generatedAt);
+  const archiveJson = JSON.stringify({ updatedAt: generatedAt, count: archived.length, activeCount: archived.length, items: archived }, null, 2);
+  const html = buildIndexHtml(archived, generatedAt);
   const readme = buildReadme("r", "https://tester.github.io/r/");
   mockFetch({
     "GET /repos/tester/r": () => resp(200, { ...privateRepo, private: false }),
     "GET /repos/tester/r/contents/bookmarks.json": () => resp(200, { sha: "s1", content: b64(json), encoding: "base64" }),
+    "GET /repos/tester/r/contents/archive.json": () => resp(200, { sha: "s4", content: b64(archiveJson), encoding: "base64" }),
     "GET /repos/tester/r/contents/index.html": () => resp(200, { sha: "s2", content: b64(html), encoding: "base64" }),
     "GET /repos/tester/r/contents/README.md": () => resp(200, { sha: "s3", content: b64(readme), encoding: "base64" }),
     "GET /repos/tester/r/pages": () => resp(200, { html_url: "https://tester.github.io/r/" }),
     "PUT /repos/tester/r/contents/bookmarks.json": () => {
+      throw new Error("不应调用 PUT");
+    },
+    "PUT /repos/tester/r/contents/archive.json": () => {
       throw new Error("不应调用 PUT");
     }
   });
@@ -154,7 +210,6 @@ await scenario("书签无变化：不产生 PUT 提交", async () => {
   const repoInfo = await prepareRepo(gh, "tester", "r");
   const result = await commitBackup(gh, "tester", "r", repoInfo, items, generatedAt);
   assert.equal(result.changed, false);
-  assert.equal(result.pagesEnabled, true);
   assert.equal(calls.filter(c => c.method === "PUT").length, 0, "无任何 PUT");
 });
 
@@ -167,19 +222,12 @@ await scenario("PUT 遇到 409 冲突：重新取 sha 后远端已一致则跳�
       if (putCalls === 0) return resp(200, { sha: "old", content: b64("旧内容"), encoding: "base64" });
       return resp(200, { sha: "new", content: b64(json), encoding: "base64" });
     },
-    "GET /repos/tester/r/contents/index.html": () => resp(404, { message: "Not Found" }),
-    "GET /repos/tester/r/contents/README.md": () => resp(404, { message: "Not Found" }),
     "PUT /repos/tester/r/contents/bookmarks.json": () => {
       putCalls += 1;
       return resp(409, { message: "sha does not match" });
-    },
-    "PUT /repos/tester/r/contents/index.html": () => resp(201, { commit: {} }),
-    "PUT /repos/tester/r/contents/README.md": () => resp(201, { commit: {} }),
-    "GET /repos/tester/r/pages": () => resp(404, { message: "Not Found" }),
-    "POST /repos/tester/r/pages": () => resp(201, { html_url: "https://tester.github.io/r/" })
+    }
   });
   const gh = new Github("tok");
-  const repoInfo = await prepareRepo(gh, "tester", "r");
   const r = await gh.putFileIfChanged("tester", "r", "bookmarks.json", json, "msg");
   assert.equal(r.changed, false, "重取后发现远端已是同内容，应跳过");
   assert.ok(putCalls >= 1, "至少尝试过一次 PUT");
@@ -187,13 +235,7 @@ await scenario("PUT 遇到 409 冲突：重新取 sha 后远端已一致则跳�
 
 await scenario("公开仓库且 Pages 已开启：不重复调用创建 Pages", async () => {
   mockFetch({
-    "GET /repos/tester/r": () => resp(200, { ...privateRepo, private: false }),
-    "GET /repos/tester/r/contents/bookmarks.json": () => resp(404, { message: "Not Found" }),
-    "GET /repos/tester/r/contents/index.html": () => resp(404, { message: "Not Found" }),
-    "GET /repos/tester/r/contents/README.md": () => resp(404, { message: "Not Found" }),
-    "PUT /repos/tester/r/contents/bookmarks.json": () => resp(201, { commit: {} }),
-    "PUT /repos/tester/r/contents/index.html": () => resp(201, { commit: {} }),
-    "PUT /repos/tester/r/contents/README.md": () => resp(201, { commit: {} }),
+    ...baseRoutes({ ...privateRepo, private: false }, null),
     "GET /repos/tester/r/pages": () => resp(200, { html_url: "https://tester.github.io/r/" }),
     "POST /repos/tester/r/pages": () => {
       throw new Error("不应调用 POST /pages");

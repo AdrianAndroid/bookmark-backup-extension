@@ -8,6 +8,7 @@ import {
   buildIndexHtml,
   buildReadme
 } from "../lib/builder.js";
+import { mergeArchive } from "../lib/backup.js";
 
 const fakeTree = [
   {
@@ -56,7 +57,8 @@ const parsed = JSON.parse(json);
 assert.equal(parsed.count, 4);
 assert.equal(parsed.items.length, 4);
 
-const html = buildIndexHtml(items, generatedAt);
+const archived = mergeArchive([], items, generatedAt);
+const html = buildIndexHtml(archived, generatedAt);
 assert.ok(html.startsWith("<!DOCTYPE html>"));
 assert.ok(!/DATA = .{0,20}<script/i.test(html), "内嵌数据中的 < 已转义");
 assert.ok(html.includes("我的书签"));
