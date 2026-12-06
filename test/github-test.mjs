@@ -245,8 +245,7 @@ await scenario("超大档案（>1MB 限制）：自动切换 Git Data API 单次
     "GET /repos/tester/r": () => resp(200, { ...privateRepo, private: false }),
     "GET /repos/tester/r/contents/archive.json": () => resp(404, { message: "Not Found" }),
     "GET /repos/tester/r/pages": () => resp(200, { html_url: "https://tester.github.io/r/" }),
-    "GET /repos/tester/r/git/ref/heads/main": () => resp(200, { object: { sha: "parent1" } }),
-    "GET /repos/tester/r/git/commits/parent1": () => resp(200, { tree: { sha: "base-tree" } }),
+    "GET /repos/tester/r/commits/main": () => resp(200, { sha: "parent1", commit: { tree: { sha: "base-tree" } } }),
     "POST /repos/tester/r/git/blobs": () => resp(201, { sha: "blob" + ++blobSeq }),
     "POST /repos/tester/r/git/trees": () => resp(201, { sha: "new-tree" }),
     "POST /repos/tester/r/git/commits": () => resp(201, { sha: "new-commit" }),
@@ -280,23 +279,17 @@ await scenario("公开仓库且 Pages 已开启：不重复调用创建 Pages", 
 });
 
 await scenario("ref 冲突（Update is not a fast forward）：自动重试成功", async () => {
-  const big2 = bigItems();
   let patchCalls = 0;
-  let refSha = "parent1";
+  let headSha = "parent1";
   mockFetch({
-    "GET /repos/tester/r": () => resp(200, { ...privateRepo, private: false }),
-    "GET /repos/tester/r/contents/archive.json": () => resp(404, { message: "Not Found" }),
-    "GET /repos/tester/r/pages": () => resp(200, { html_url: "https://tester.github.io/r/" }),
-    "GET /repos/tester/r/git/ref/heads/main": () => resp(200, { object: { sha: refSha } }),
-    "GET /repos/tester/r/git/commits/parent1": () => resp(200, { tree: { sha: "tree-a" } }),
-    "GET /repos/tester/r/git/commits/moved1": () => resp(200, { tree: { sha: "tree-b" } }),
+    "GET /repos/tester/r/commits/main": () => resp(200, { sha: headSha, commit: { tree: { sha: "tree-" + headSha } } }),
     "POST /repos/tester/r/git/blobs": () => resp(201, { sha: "blob-x" }),
     "POST /repos/tester/r/git/trees": () => resp(201, { sha: "tree-n" }),
     "POST /repos/tester/r/git/commits": () => resp(201, { sha: "commit-n" }),
     "PATCH /repos/tester/r/git/refs/heads/main": () => {
       patchCalls += 1;
       if (patchCalls === 1) {
-        refSha = "moved1";
+        headSha = "moved1";
         return resp(422, { message: "Update is not a fast forward" });
       }
       return resp(200, { ref: "refs/heads/main", object: { sha: "commit-n" } });
@@ -306,7 +299,31 @@ await scenario("ref 冲突（Update is not a fast forward）：自动重试成�
   const r = await gh.commitManyFiles("tester", "r", "main", [{ path: "a.json", content: "x" }], "msg");
   assert.equal(r.changed, true);
   assert.equal(patchCalls, 2, "第一次被拒后重试成功");
-  assert.ok(calls.some(c => c.path.endsWith("/git/commits/moved1")), "重试时基于新的 ref 重建提交");
+  assert.ok(calls.filter(c => c.path.endsWith("/commits/main")).length >= 2, "重试时基于新的 HEAD 重建提交");
+});
+
+await scenario("持续冲突（缓存窗口）：重试后最终 force 推送成功", async () => {
+  let patchCalls = 0;
+  const forceCalls = [];
+  mockFetch({
+    "GET /repos/tester/r/commits/main": () => resp(200, { sha: "stale-head", commit: { tree: { sha: "tree-stale" } } }),
+    "POST /repos/tester/r/git/blobs": () => resp(201, { sha: "blob-x" }),
+    "POST /repos/tester/r/git/trees": () => resp(201, { sha: "tree-n" }),
+    "POST /repos/tester/r/git/commits": () => resp(201, { sha: "commit-n" }),
+    "PATCH /repos/tester/r/git/refs/heads/main": (opts) => {
+      patchCalls += 1;
+      forceCalls.push(!!JSON.parse(opts.body).force);
+      if (!JSON.parse(opts.body).force) {
+        return resp(422, { message: "Update is not a fast forward" });
+      }
+      return resp(200, { ref: "refs/heads/main", object: { sha: "commit-n" } });
+    }
+  });
+  const gh = new Github("tok");
+  const r = await gh.commitManyFiles("tester", "r", "main", [{ path: "a.json", content: "x" }], "msg");
+  assert.equal(r.changed, true);
+  assert.equal(patchCalls, 4, "前三次被拒后第四次 force 成功");
+  assert.deepEqual(forceCalls, [false, false, false, true], "仅最后一次使用 force");
 });
 
 function bigItems() {
@@ -317,5 +334,25 @@ function bigItems() {
     pathStr: "书签栏"
   }));
 }
+
+await scenario("书签无变化（指纹相同）：仅读档案，不再提交任何文件", async () => {
+  const routes = baseRoutes({ ...privateRepo, private: false }, null);
+  mockFetch(routes);
+  const gh = new Github("tok");
+  const repoInfo = await prepareRepo(gh, "tester", "r");
+  calls.length = 0;
+  const first = await commitBackup(gh, "tester", "r", repoInfo, items, generatedAt, "");
+  assert.equal(first.changed, true);
+  assert.ok(first.fingerprint, "返回指纹");
+  calls.length = 0;
+  const second = await commitBackup(gh, "tester", "r", repoInfo, items, "2026-12-06T18:00:00.000Z", first.fingerprint);
+  assert.equal(second.changed, false, "指纹相同判定无变化");
+  assert.equal(second.count, 2);
+  assert.deepEqual(
+    calls.map(c => c.method + " " + c.path),
+    ["GET /repos/tester/r/contents/archive.json"],
+    "只读取档案一次，无任何 PUT/git 提交"
+  );
+});
 
 console.log("全部 mock 测试执行完毕");

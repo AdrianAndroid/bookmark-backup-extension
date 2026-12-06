@@ -42,13 +42,15 @@ async function backupNow() {
   if (!items.length) throw new Error("没有读取到任何书签");
   const generatedAt = new Date().toISOString();
 
-  const result = await commitBackup(gh, user.login, s.repo, repoInfo, items, generatedAt);
+  const prev = await chrome.storage.local.get(["lastFp"]);
+  const result = await commitBackup(gh, user.login, s.repo, repoInfo, items, generatedAt, prev.lastFp || "");
 
   await chrome.storage.local.set({
     owner: user.login,
     repo: s.repo,
     lastBackup: generatedAt,
-    lastResult: result
+    lastResult: result,
+    lastFp: result.fingerprint || ""
   });
   return result;
 }
