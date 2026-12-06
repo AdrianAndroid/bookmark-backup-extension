@@ -233,6 +233,38 @@ await scenario("PUT 遇到 409 冲突：重新取 sha 后远端已一致则跳�
   assert.ok(putCalls >= 1, "至少尝试过一次 PUT");
 });
 
+await scenario("超大档案（>1MB 限制）：自动切换 Git Data API 单次提交", async () => {
+  const big = Array.from({ length: 4200 }, (_, i) => ({
+    title: "书签" + i + "xxxxxxxxxx",
+    url: "https://example.com/path/" + i + "/" + "a".repeat(80),
+    path: ["书签栏"],
+    pathStr: "书签栏"
+  }));
+  let blobSeq = 0;
+  mockFetch({
+    "GET /repos/tester/r": () => resp(200, { ...privateRepo, private: false }),
+    "GET /repos/tester/r/contents/archive.json": () => resp(404, { message: "Not Found" }),
+    "GET /repos/tester/r/pages": () => resp(200, { html_url: "https://tester.github.io/r/" }),
+    "GET /repos/tester/r/git/ref/heads/main": () => resp(200, { object: { sha: "parent1" } }),
+    "GET /repos/tester/r/git/commits/parent1": () => resp(200, { tree: { sha: "base-tree" } }),
+    "POST /repos/tester/r/git/blobs": () => resp(201, { sha: "blob" + ++blobSeq }),
+    "POST /repos/tester/r/git/trees": () => resp(201, { sha: "new-tree" }),
+    "POST /repos/tester/r/git/commits": () => resp(201, { sha: "new-commit" }),
+    "PATCH /repos/tester/r/git/refs/heads/main": () => resp(200, { ref: "refs/heads/main" })
+  });
+  const gh = new Github("tok");
+  const repoInfo = await prepareRepo(gh, "tester", "r");
+  const result = await commitBackup(gh, "tester", "r", repoInfo, big, generatedAt);
+  assert.equal(result.changed, true);
+  assert.equal(result.count, 4200);
+  assert.equal(calls.filter(c => c.path.includes("/contents/")).length, 1, "仅读取 archive.json，不再走 contents 写入");
+  assert.equal(calls.filter(c => c.method === "PUT").length, 0, "大文件不走 contents PUT");
+  assert.equal(blobSeq, 4, "四个文件各建一个 blob");
+  assert.equal(calls.filter(c => c.method === "PATCH").length, 1, "ref 更新一次，产生一条 commit");
+  const treeCall = calls.find(c => c.path.endsWith("/git/trees"));
+  assert.ok(treeCall, "调用了 createTree");
+});
+
 await scenario("公开仓库且 Pages 已开启：不重复调用创建 Pages", async () => {
   mockFetch({
     ...baseRoutes({ ...privateRepo, private: false }, null),

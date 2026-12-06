@@ -66,10 +66,12 @@ backupBtn.addEventListener("click", async () => {
     const r = res.result;
     let text;
     if (r.pagesError) {
-      text = r.pagesError + "（共 " + r.count + " 条书签）";
+      text = r.pagesError + "（共 " + r.count + " 条书签，档案 " + (r.archivedCount || r.count) + " 条）";
       renderResult(true, text);
     } else {
-      renderResult(true, r.changed ? "备份完成，共 " + r.count + " 条书签。" : "书签无变化，未产生新提交（共 " + r.count + " 条）。");
+      const arch = r.archivedCount || r.count;
+      const archNote = arch > r.count ? "，档案共 " + arch + " 条（含历史）" : "";
+      renderResult(true, r.changed ? "备份完成，共 " + r.count + " 条书签" + archNote + "。" : "书签无变化，未产生新提交（共 " + r.count + " 条）。");
     }
     repoLink.href = r.repoUrl;
     repoLink.classList.remove("hide");
